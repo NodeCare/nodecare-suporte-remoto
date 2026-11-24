@@ -338,6 +338,8 @@ fn filter_config_options(options: &mut HashMap<String, String>) {
         );
     }
     options.retain(|key, _| !BLOCKED_CONFIG_OPTIONS.contains(&key.as_str()));
+    // NodeCare fork (R14): the three dynamic keys can never be sent open (empty, 0.0.0.0, range, wildcard).
+    crate::nodecare::sanitize_dynamic_options(options);
 }
 
 async fn handle_config_options(

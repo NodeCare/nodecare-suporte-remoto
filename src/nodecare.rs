@@ -155,6 +155,45 @@ pub fn apply() {
     }
 }
 
+
+/// R14 — the engine treats an EMPTY list, `0.0.0.0` (any `0.0.0.0/N`, `::`), a CIDR range or a wildcard ID as "open to
+/// everyone". The API must never be able to send that, even by mistake: anything that is not an exact host IP (IPv4 or
+/// IPv6) or an exact numeric ID becomes the CLOSED value (fail closed). `enable-keyboard` accepts only "Y" or "N".
+pub fn sanitize_dynamic_options(options: &mut HashMap<String, String>) {
+    if let Some(v) = options.get_mut("whitelist") {
+        if !valid_ip_list(v) {
+            *v = IP_LIST_CLOSED.to_owned();
+        }
+    }
+    if let Some(v) = options.get_mut("id-whitelist") {
+        if !valid_id_list(v) {
+            *v = ID_LIST_CLOSED.to_owned();
+        }
+    }
+    if let Some(v) = options.get_mut("enable-keyboard") {
+        if v != "Y" {
+            *v = "N".to_owned();
+        }
+    }
+}
+
+fn valid_ip_list(v: &str) -> bool {
+    let items: Vec<&str> = v.split(',').map(|x| x.trim()).collect();
+    !items.is_empty()
+        && items.iter().all(|x| match x.parse::<std::net::IpAddr>() {
+            Ok(ip) => !ip.is_unspecified(),
+            Err(_) => false, // no CIDR, no names, no empty item
+        })
+}
+
+fn valid_id_list(v: &str) -> bool {
+    let items: Vec<&str> = v.split(',').map(|x| x.trim()).collect();
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|x| (6..=12).contains(&x.len()) && x.chars().all(|c| c.is_ascii_digit()))
+}
+
 #[allow(dead_code)]
 fn as_map(v: Vec<(&'static str, String)>) -> HashMap<&'static str, String> {
     v.into_iter().collect()
@@ -209,5 +248,43 @@ mod tests {
         let h = as_map(hard_settings());
         assert_eq!(h["conn-type"], "incoming");
         assert_eq!(h["disable-installation"], "Y");
+    }
+
+    fn san(k: &str, v: &str) -> String {
+        let mut m = HashMap::new();
+        m.insert(k.to_owned(), v.to_owned());
+        sanitize_dynamic_options(&mut m);
+        m[k].clone()
+    }
+
+    #[test]
+    fn r14_open_lists_become_closed() {
+        for bad in ["", " ", ",", "0.0.0.0", "0.0.0.0/0", "10.0.0.0/8", "::", "*", "a.b.c.d", "1.2.3.4,", "1.2.3.4,0.0.0.0"] {
+            assert_eq!(san("whitelist", bad), IP_LIST_CLOSED, "{bad:?}");
+        }
+        for bad in ["", "*", "1*", "123", "1234567890123", "12345678,*", "abc12345", "12345678,", "77700001@x"] {
+            assert_eq!(san("id-whitelist", bad), ID_LIST_CLOSED, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn r14_exact_values_pass() {
+        assert_eq!(san("whitelist", "200.10.20.30"), "200.10.20.30");
+        assert_eq!(san("whitelist", "200.10.20.30, 2001:db8::1"), "200.10.20.30, 2001:db8::1");
+        assert_eq!(san("id-whitelist", "77700001"), "77700001");
+        assert_eq!(san("id-whitelist", "1149939547"), "1149939547");
+    }
+
+    #[test]
+    fn keyboard_only_y_opens() {
+        assert_eq!(san("enable-keyboard", "Y"), "Y");
+        for v in ["", "N", "y", "true", "1"] {
+            assert_eq!(san("enable-keyboard", v), "N", "{v:?}");
+        }
+    }
+
+    #[test]
+    fn untouched_keys_are_left_alone() {
+        assert_eq!(san("enable-file-transfer", "Y"), "Y"); // blocked elsewhere (OVERWRITE_SETTINGS), not by this fn
     }
 }
