@@ -22,6 +22,10 @@ const kKeyTranslateMode = 'translate';
 const String kPlatformAdditionsIsWayland = "is_wayland";
 const String kPlatformAdditionsIsInstalled = "is_installed";
 const String kPlatformAdditionsIddImpl = "idd_impl";
+// NodeCare fork (modified from RustDesk, AGPL-3.0).
+const String kNodecareDisplayName = 'Nodecare Suporte Remoto';
+const String kNodecareSourceUrl = String.fromEnvironment('NODECARE_SOURCE_URL', defaultValue: '');
+const String kNodecareSiteUrl = 'https://nodecare.com.br';
 const String kPlatformAdditionsRustDeskVirtualDisplays =
     "rustdesk_virtual_displays";
 const String kPlatformAdditionsAmyuniVirtualDisplays =
