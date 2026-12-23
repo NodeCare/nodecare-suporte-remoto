@@ -95,6 +95,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   // Uri links dispatch
   HWND hwnd = ::FindWindowW(getWindowClassName(), app_name.c_str());
+  // NodeCare fork (#2151 r4): the main window title is the DISPLAY name, so the lookup by the internal name never
+  // finds a running technician application and the link would start a second one. Only the technician role is
+  // affected: the clinic application does not open links.
+  if (hwnd == NULL && app_name == L"NodecareTecnico") {
+    hwnd = ::FindWindowW(getWindowClassName(), L"NodeCare Suporte Remoto - T\u00e9cnico");
+  }
   if (hwnd != NULL) {
     // Allow multiple flutter instances when being executed by parameters
     // contained in whitelists.

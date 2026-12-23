@@ -94,6 +94,12 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
         i += 1;
     }
+    // NodeCare fork (#2151 r4): the technician application registers its link scheme for the CURRENT USER (HKCU) when
+    // it is opened by hand or by the link itself: no installer, no administrator. A no-op for the clinic role.
+    #[cfg(windows)]
+    if args.is_empty() || args[0].starts_with(&crate::get_uri_prefix()) {
+        crate::nodecare::register_scheme_for_current_user();
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
         #[cfg(target_os = "linux")]

@@ -9,17 +9,88 @@
 use hbb_common::config;
 use std::collections::HashMap;
 
-/// Nome interno (executável, serviço, pasta de configuração, esquema do link). Sem espaço.
-pub const APP_NAME: &str = "NodecareSuporte";
-/// Nome mostrado ao usuário.
-pub const DISPLAY_NAME: &str = "Nodecare Suporte Remoto";
-
 const fn env_or_empty(v: Option<&'static str>) -> &'static str {
     match v {
         Some(v) => v,
         None => "",
     }
 }
+
+/// #2151 r4 — the fork builds TWO applications from the same source; the role is fixed at build time by
+/// `NODECARE_PAPEL` (`clinica` | `tecnico`). The clinic one only RECEIVES; the technician one only goes OUT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Papel {
+    Clinica,
+    Tecnico,
+}
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Exact match only: anything else (empty, other case, spaces) is NOT a role.
+pub const fn papel_de(v: &str) -> Option<Papel> {
+    if same(v, "clinica") {
+        Some(Papel::Clinica)
+    } else if same(v, "tecnico") {
+        Some(Papel::Tecnico)
+    } else {
+        None
+    }
+}
+
+impl Papel {
+    /// Nome interno (executável, serviço, pasta de configuração, esquema do link). Sem espaço.
+    pub const fn app_name(self) -> &'static str {
+        match self {
+            Papel::Clinica => "NodecareSuporte",
+            Papel::Tecnico => "NodecareTecnico",
+        }
+    }
+    /// Nome mostrado ao usuário.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Papel::Clinica => "Nodecare Suporte Remoto",
+            Papel::Tecnico => "NodeCare Suporte Remoto - Técnico",
+        }
+    }
+    /// `conn-type` do motor: a clínica só recebe, o técnico só sai.
+    pub const fn conn_type(self) -> &'static str {
+        match self {
+            Papel::Clinica => "incoming",
+            Papel::Tecnico => "outgoing",
+        }
+    }
+}
+
+pub const PAPEL_DO_BUILD: &str = env_or_empty(option_env!("NODECARE_PAPEL"));
+/// The role of THIS build. Tests run without the variable and exercise both roles through the `*_do` functions.
+pub const PAPEL: Papel = match papel_de(PAPEL_DO_BUILD) {
+    Some(p) => p,
+    None => Papel::Clinica,
+};
+// O build FALHA sem o papel (nunca nasce um aplicativo "sem papel" que cairia no da clínica por omissão).
+#[cfg(not(test))]
+const _: () = assert!(
+    papel_de(PAPEL_DO_BUILD).is_some(),
+    "NODECARE_PAPEL é obrigatório no build: clinica ou tecnico"
+);
+
+/// Nome interno (executável, serviço, pasta de configuração, esquema do link). Sem espaço.
+pub const APP_NAME: &str = PAPEL.app_name();
+/// Nome mostrado ao usuário.
+pub const DISPLAY_NAME: &str = PAPEL.display_name();
 
 /// Servidor de ID/relay (host sem porta), chave pública do hbbs e API, fixados em tempo de build.
 pub const SERVER_HOST: &str = env_or_empty(option_env!("NODECARE_HOST"));
@@ -52,6 +123,26 @@ pub fn is_homologacao() -> bool {
 
 /// Opções travadas: ninguém muda (nem a API, nem a tela, nem arquivo).
 pub fn overwrite_settings() -> Vec<(&'static str, String)> {
+    overwrite_settings_do(PAPEL)
+}
+
+/// The list is exactly the one of #2151 F1 for BOTH roles: the technician keeps every lock of the clinic (file transfer,
+/// clipboard, tunnel, terminal, recording, camera...). What only matters on the side that connects is a LOCAL option of
+/// the engine and lives in `overwrite_local_settings_do`.
+pub fn overwrite_settings_do(_papel: Papel) -> Vec<(&'static str, String)> {
+    overwrite_settings_comuns()
+}
+
+/// Local options (the engine reads them from `LocalConfig`, so they are locked in `OVERWRITE_LOCAL_SETTINGS`).
+/// The technician never records by itself a session it opens: no screen of a clinic on the technician's disk.
+pub fn overwrite_local_settings_do(papel: Papel) -> Vec<(&'static str, String)> {
+    match papel {
+        Papel::Clinica => vec![],
+        Papel::Tecnico => vec![("allow-auto-record-outgoing", "N".to_owned())],
+    }
+}
+
+fn overwrite_settings_comuns() -> Vec<(&'static str, String)> {
     let n = |k| (k, "N".to_owned());
     let y = |k| (k, "Y".to_owned());
     vec![
@@ -120,15 +211,92 @@ pub fn builtin_settings() -> Vec<(&'static str, String)> {
     .collect()
 }
 
-/// Só recebe conexão, sem instalação, sem conta, sem catálogo, sem escuta TCP direta.
+/// Clínica: só recebe conexão. Técnico: só sai. Os dois: sem instalação, sem conta, sem catálogo, sem escuta TCP direta.
 pub fn hard_settings() -> Vec<(&'static str, String)> {
+    hard_settings_do(PAPEL)
+}
+
+pub fn hard_settings_do(papel: Papel) -> Vec<(&'static str, String)> {
     vec![
-        ("conn-type", "incoming".to_owned()),
+        ("conn-type", papel.conn_type().to_owned()),
+        // no installer for either role: the technician registers its link scheme per user (HKCU), see below
         ("disable-installation", "Y".to_owned()),
         ("disable-ab", "Y".to_owned()),
         ("disable-account", "Y".to_owned()),
         ("disable-tcp-listen", "Y".to_owned()),
     ]
+}
+
+/// #2151 r4 — the link the Central opens (`<scheme>://<id>`). Upstream only registers the scheme when the application
+/// is INSTALLED (HKEY_CLASSES_ROOT, needs administrator), and both roles are built with the installation disabled.
+/// The technician registers it for the CURRENT USER instead (HKCU\Software\Classes), with no elevation.
+pub fn scheme_do(papel: Papel) -> String {
+    papel.app_name().to_lowercase()
+}
+
+/// Only the technician opens links; the clinic never registers anything.
+pub fn registers_scheme(papel: Papel) -> bool {
+    papel == Papel::Tecnico
+}
+
+/// The command Windows runs for the link: the executable, then the link as ONE quoted argument.
+pub fn scheme_command(exe: &str) -> String {
+    format!("\"{exe}\" \"%1\"")
+}
+
+/// The registry must point to a place that still exists tomorrow. The portable wrapper unpacks to
+/// `%LOCALAPPDATA%\<name>` (stable); an executable running from the TEMP folder is never registered.
+/// Returns the command to write, or `None` when nothing must be written (already right, or unstable place).
+pub fn scheme_command_to_write(exe: &str, temp_dir: &str, registered: Option<&str>) -> Option<String> {
+    let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let (e, t) = (norm(exe), norm(temp_dir));
+    if e.is_empty() || (!t.is_empty() && e.starts_with(&format!("{t}\\"))) {
+        return None;
+    }
+    let wanted = scheme_command(exe);
+    match registered {
+        Some(r) if r == wanted => None,
+        _ => Some(wanted), // first run, or the executable moved to another folder
+    }
+}
+
+// --- engine glue: everything from here to the end marker depends on the engine and is NOT in the isolated test crate ---
+
+/// Writes `HKCU\Software\Classes\<scheme>` when it is missing or points elsewhere. Never elevates, never fails the start.
+#[cfg(windows)]
+pub fn register_scheme_for_current_user() {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    if !registers_scheme(PAPEL) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe = exe.to_string_lossy().to_string();
+    let temp = std::env::temp_dir().to_string_lossy().to_string();
+    let scheme = scheme_do(PAPEL);
+    let base = format!("Software\\Classes\\{scheme}");
+    let command_key = format!("{base}\\shell\\open\\command");
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let registered: Option<String> = hkcu
+        .open_subkey(&command_key)
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("").ok());
+    let Some(command) = scheme_command_to_write(&exe, &temp, registered.as_deref()) else {
+        return;
+    };
+    let write = || -> std::io::Result<()> {
+        let (k, _) = hkcu.create_subkey(&base)?;
+        k.set_value("", &format!("URL:{} Protocol", DISPLAY_NAME))?;
+        k.set_value("URL Protocol", &"")?;
+        let (c, _) = hkcu.create_subkey(&command_key)?;
+        c.set_value("", &command)?;
+        Ok(())
+    };
+    match write() {
+        Ok(()) => hbb_common::log::info!("link scheme {scheme}:// registered for the current user"),
+        Err(e) => hbb_common::log::error!("could not register the link scheme {scheme}://: {e}"),
+    }
 }
 
 /// Chamado no lugar de `load_custom_client`: nada vem de arquivo (`custom.txt` é ignorado).
@@ -139,6 +307,11 @@ pub fn apply() {
         over.insert(k.to_owned(), v);
     }
     drop(over);
+    let mut local = config::OVERWRITE_LOCAL_SETTINGS.write().unwrap();
+    for (k, v) in overwrite_local_settings_do(PAPEL) {
+        local.insert(k.to_owned(), v);
+    }
+    drop(local);
     let mut def = config::DEFAULT_SETTINGS.write().unwrap();
     for (k, v) in dynamic_defaults() {
         def.insert(k.to_owned(), v);
@@ -154,6 +327,8 @@ pub fn apply() {
         h.insert(k.to_owned(), v);
     }
 }
+
+// --- end of the engine glue ---
 
 
 /// R14 — the engine treats an EMPTY list, `0.0.0.0` (any `0.0.0.0/N`, `::`), a CIDR range or a wildcard ID as "open to
@@ -245,9 +420,122 @@ mod tests {
 
     #[test]
     fn hard_settings_are_incoming_only() {
-        let h = as_map(hard_settings());
+        let h = as_map(hard_settings_do(Papel::Clinica));
         assert_eq!(h["conn-type"], "incoming");
         assert_eq!(h["disable-installation"], "Y");
+    }
+
+    // ---- #2151 r4: the two roles ----
+
+    #[test]
+    fn the_role_is_an_exact_word() {
+        assert_eq!(papel_de("clinica"), Some(Papel::Clinica));
+        assert_eq!(papel_de("tecnico"), Some(Papel::Tecnico));
+        for bad in ["", " ", "Clinica", "TECNICO", "tecnico ", "técnico", "clinica,tecnico", "outgoing"] {
+            assert_eq!(papel_de(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_clinic_is_bit_for_bit_the_f1_application() {
+        // the exact lists of 0ce64c302 (the published 1.5.3): any drift in the clinic role turns this red
+        assert_eq!(Papel::Clinica.app_name(), "NodecareSuporte");
+        assert_eq!(Papel::Clinica.display_name(), "Nodecare Suporte Remoto");
+        let h = hard_settings_do(Papel::Clinica);
+        assert_eq!(
+            h,
+            vec![
+                ("conn-type", "incoming".to_owned()),
+                ("disable-installation", "Y".to_owned()),
+                ("disable-ab", "Y".to_owned()),
+                ("disable-account", "Y".to_owned()),
+                ("disable-tcp-listen", "Y".to_owned()),
+            ]
+        );
+        let over = overwrite_settings_do(Papel::Clinica);
+        assert_eq!(over.len(), 29);
+        assert_eq!(over, overwrite_settings_comuns());
+        assert!(overwrite_local_settings_do(Papel::Clinica).is_empty());
+        assert!(!registers_scheme(Papel::Clinica));
+    }
+
+    #[test]
+    fn the_technician_only_goes_out_and_has_its_own_names() {
+        let h = as_map(hard_settings_do(Papel::Tecnico));
+        assert_eq!(h["conn-type"], "outgoing");
+        for k in ["disable-installation", "disable-ab", "disable-account", "disable-tcp-listen"] {
+            assert_eq!(h[k], "Y", "{k}");
+        }
+        assert_eq!(Papel::Tecnico.app_name(), "NodecareTecnico");
+        assert_eq!(Papel::Tecnico.display_name(), "NodeCare Suporte Remoto - Técnico");
+        assert_ne!(Papel::Tecnico.app_name().to_lowercase(), Papel::Clinica.app_name().to_lowercase());
+        assert_eq!(scheme_do(Papel::Tecnico), "nodecaretecnico");
+        assert_eq!(scheme_do(Papel::Clinica), "nodecaresuporte");
+        assert!(registers_scheme(Papel::Tecnico));
+        assert!(!Papel::Tecnico.app_name().contains(' '));
+    }
+
+    #[test]
+    fn the_technician_keeps_every_lock_of_the_clinic() {
+        let clinica = as_map(overwrite_settings_do(Papel::Clinica));
+        let tecnico = as_map(overwrite_settings_do(Papel::Tecnico));
+        for (k, v) in &clinica {
+            assert_eq!(tecnico.get(k), Some(v), "{k}");
+        }
+        for k in [
+            "enable-file-transfer", "enable-clipboard", "enable-tunnel", "enable-terminal",
+            "enable-record-session", "allow-auto-record-incoming", "enable-camera",
+        ] {
+            assert_eq!(tecnico[k], "N", "{k}");
+        }
+        assert_eq!(as_map(overwrite_local_settings_do(Papel::Tecnico))["allow-auto-record-outgoing"], "N");
+        for k in ["custom-rendezvous-server", "relay-server", "key", "api-server"] {
+            assert!(tecnico.contains_key(k), "{k} must be compiled in");
+        }
+        for k in ["whitelist", "id-whitelist", "enable-keyboard"] {
+            assert!(!tecnico.contains_key(k), "{k} must stay dynamic");
+        }
+    }
+
+    #[test]
+    fn the_link_command_is_the_exe_and_one_quoted_argument() {
+        assert_eq!(
+            scheme_command(r"C:\Users\ana\AppData\Local\nodecaretecnico\NodecareTecnico.exe"),
+            r#""C:\Users\ana\AppData\Local\nodecaretecnico\NodecareTecnico.exe" "%1""#
+        );
+    }
+
+    #[test]
+    fn the_scheme_is_written_on_first_run_and_rewritten_when_the_exe_moves() {
+        let temp = r"C:\Users\ana\AppData\Local\Temp";
+        let a = r"C:\Users\ana\AppData\Local\nodecaretecnico\NodecareTecnico.exe";
+        let b = r"D:\apps\NodecareTecnico.exe";
+        // first run: nothing registered
+        assert_eq!(scheme_command_to_write(a, temp, None), Some(scheme_command(a)));
+        // already right: nothing to write
+        assert_eq!(scheme_command_to_write(a, temp, Some(&scheme_command(a))), None);
+        // the executable moved to another folder: rewrite
+        assert_eq!(scheme_command_to_write(b, temp, Some(&scheme_command(a))), Some(scheme_command(b)));
+        // someone else's command in the key: rewrite
+        assert_eq!(scheme_command_to_write(a, temp, Some("calc.exe")), Some(scheme_command(a)));
+    }
+
+    #[test]
+    fn an_exe_running_from_temp_is_never_registered() {
+        let temp = r"C:\Users\ana\AppData\Local\Temp\";
+        for exe in [
+            r"C:\Users\ana\AppData\Local\Temp\x\NodecareTecnico.exe",
+            r"c:\users\ANA\appdata\local\temp\NodecareTecnico.exe",
+            r"C:/Users/ana/AppData/Local/Temp/pkg/NodecareTecnico.exe",
+            "",
+        ] {
+            assert_eq!(scheme_command_to_write(exe, temp, None), None, "{exe:?}");
+        }
+        // a sibling folder whose name only STARTS like temp is not temp
+        let vizinho = r"C:\Users\ana\AppData\Local\Temporario\NodecareTecnico.exe";
+        assert!(scheme_command_to_write(vizinho, temp, None).is_some());
+        // unknown temp dir: register (never blocks the first run)
+        assert!(scheme_command_to_write(r"C:\x\NodecareTecnico.exe", "", None).is_some());
     }
 
     fn san(k: &str, v: &str) -> String {
