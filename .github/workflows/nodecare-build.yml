@@ -17,6 +17,8 @@ permissions:
 env:
   RUST_VERSION: "1.75"
   FLUTTER_VERSION: "3.24.5"
+  # SHA-256 do flutter_windows_3.24.5-stable.zip, de flutter_infra_release/releases/releases_windows.json
+  FLUTTER_SHA256: "b8a7485acd3c6fb23a76b7ac09f89e8d93d62fbff7147c6f5f8c5686d949eeac"
   LLVM_VERSION: "15.0.6"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
@@ -88,12 +90,30 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
-      - name: Install flutter
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0
-        with:
-          channel: "stable"
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          architecture: x64
+      # 23/12/2026: a imagem windows-2022 20261213.394 deixou de trazer o `unzip` (Git for Windows 2.56.1.2) e a
+      # subosito/flutter-action seguia adiante sem extrair nada. Baixamos o Flutter oficial, conferimos o SHA-256
+      # do manifesto da Google e extraímos com o 7-Zip da imagem; qualquer falha para o build AQUI.
+      - name: Install flutter (oficial, conferido por SHA-256)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pai = 'C:\hostedtoolcache\windows\flutter'
+          $destino = "$pai\stable-$env:FLUTTER_VERSION-x64"
+          $zip = "$env:RUNNER_TEMP\flutter.zip"
+          curl.exe --fail --location --silent --show-error --connect-timeout 15 --retry 5 -o $zip "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_$env:FLUTTER_VERSION-stable.zip"
+          if ($LASTEXITCODE -ne 0) { throw "download do Flutter falhou: $LASTEXITCODE" }
+          $h = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($h -ne $env:FLUTTER_SHA256) { throw "o Flutter mudou: $h" }
+          New-Item -ItemType Directory -Force $pai | Out-Null
+          & 'C:\Program Files\7-Zip\7z.exe' x $zip "-o$pai" -y -bso0 -bsp0
+          if ($LASTEXITCODE -ne 0) { throw "extração do Flutter falhou: $LASTEXITCODE" }
+          Move-Item "$pai\flutter" $destino
+          Remove-Item $zip
+          if (-not (Test-Path "$destino\bin\flutter.bat")) { throw "flutter.bat não está em $destino" }
+          "FLUTTER_ROOT=$destino" >> $env:GITHUB_ENV
+          "PUB_CACHE=$destino\.pub-cache" >> $env:GITHUB_ENV
+          "$destino\bin" >> $env:GITHUB_PATH
+          "$destino\bin\cache\dart-sdk\bin" >> $env:GITHUB_PATH
+          "$destino\.pub-cache\bin" >> $env:GITHUB_PATH
 
       - name: Replace engine with rustdesk custom flutter engine (conferido por SHA-256)
         run: |
